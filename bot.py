@@ -23,14 +23,14 @@ from telegram.ext import (
 def get_main_menu_keyboard():
     """Главное меню с кнопками"""
     keyboard = [
-        [KeyboardButton("🐾 Мой питомец"), KeyboardButton("🔔 Напоминания")],
-        [KeyboardButton("📋 История"), KeyboardButton("📄 Экспорт PDF")],
-        [KeyboardButton("📝 Заметка")],
+        [KeyboardButton("🐾 Мой питомец"), KeyboardButton("📋 История")],
+        [KeyboardButton("📝 Заметка"), KeyboardButton("🔔 Напоминания")],
+        [KeyboardButton("📄 Экспорт PDF"), KeyboardButton("👨‍👩‍👧‍👦 Семья")],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 from database import Database
-from pdf_export import generate_pdf_report
+from pdf_export import generate_pdf_report, generate_family_pdf_report
 
 # Настройка логирования
 logging.basicConfig(
@@ -69,6 +69,9 @@ STATE_SUPERVISOR_TRANSCRIPTION = "supervisor_transcription"
 STATE_NORMAL = "normal"
 STATE_NOTE_TEXT = "note_text"
 STATE_NOTE_TAG = "note_tag"
+STATE_FAMILY_CREATE_NAME = "family_create_name"
+STATE_FAMILY_ADD_MEMBER = "family_add_member"
+STATE_FAMILY_RENAME = "family_rename"
 
 # Серверный часовой пояс (Москва)
 SERVER_TIMEZONE = "+03:00"
@@ -184,13 +187,44 @@ def clear_user_state(user_id: int):
     USER_STATES.pop(f"{user_id}_data", None)
 
 
+async def check_and_notify_invitations(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Проверить и уведомить о pending-приглашениях в семью"""
+    user = update.effective_user
+    username = user.username
+    if not username:
+        return
+    invitations = db.get_pending_invitations_for_username(username)
+    for inv in invitations:
+        if inv.get("notified"):
+            continue
+        keyboard = [
+            [InlineKeyboardButton("✅ Принять", callback_data=f"fam_invite_accept_{inv['id']}")],
+            [InlineKeyboardButton("❌ Отклонить", callback_data=f"fam_invite_decline_{inv['id']}")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        try:
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=f"👨‍👩‍👧‍👦 Тебя приглашают в семью «{inv['family_name']}»!\n\n"
+                     f"Принять приглашение?",
+                reply_markup=reply_markup
+            )
+            db.mark_invitation_notified(inv["id"])
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление о приглашении: {e}")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик команды /start — онбординг"""
     user_id = update.effective_user.id
     # На всякий случай очищаем старые состояния (напоминания и т.п.),
     # чтобы они не мешали новому онбордингу
     clear_user_state(user_id)
-    
+
+    # Трекинг username
+    db.upsert_username(user_id, update.effective_user.username)
+    await check_and_notify_invitations(update, context)
+
     # Проверяем, является ли пользователь супервизором
     if db.is_supervisor(user_id):
         pending = db.get_pending_transcription_requests()
@@ -486,14 +520,25 @@ async def handle_timezone_callback(update: Update, context: ContextTypes.DEFAULT
 async def reminder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Команда /reminder — создание напоминания"""
     user_id = update.effective_user.id
-    
+
     pet = db.get_pet(user_id)
     if not pet:
         await update.message.reply_text(
             "Сначала добавь питомца!\nНапиши /start"
         )
         return
-    
+
+    # Если в семье — показать выбор scope
+    family = db.get_user_family(user_id)
+    if family:
+        keyboard = [
+            [InlineKeyboardButton("👤 Для себя", callback_data="scope_reminder_personal")],
+            [InlineKeyboardButton("👨‍👩‍👧‍👦 Для семьи", callback_data="scope_reminder_family")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text("Кому напоминание?", reply_markup=reply_markup)
+        return
+
     set_user_state(user_id, STATE_REMINDER_TEXT)
     await update.message.reply_text("Что нужно напомнить?")
 
@@ -505,7 +550,9 @@ async def handle_reminder_flow(update: Update, context: ContextTypes.DEFAULT_TYP
     text = update.message.text.strip()
 
     if state == STATE_REMINDER_TEXT:
-        set_user_state(user_id, STATE_REMINDER_DAY, {"text": text})
+        existing_data = get_user_data(user_id)
+        family_id = existing_data.get("family_id") if existing_data else None
+        set_user_state(user_id, STATE_REMINDER_DAY, {"text": text, "family_id": family_id})
 
         # Выбор дня
         from datetime import timedelta
@@ -567,11 +614,13 @@ async def handle_reminder_day_callback(update: Update, context: ContextTypes.DEF
 
     # Быстрые варианты (сразу создаём напоминание)
     # Время "через X часов" не зависит от часового пояса - просто добавляем к текущему
+    reminder_pet_id = user_data.get("family_pet_id") or pet["id"]
+
     if data == "day_quick_1h":
         remind_at = now + timedelta(hours=1)
         # Показываем пользователю время в его часовом поясе
         user_time = convert_server_time_to_user(remind_at, user_tz)
-        db.create_reminder(user_id, pet["id"], user_data["text"], remind_at)
+        db.create_reminder(user_id, reminder_pet_id, user_data["text"], remind_at, family_id=user_data.get("family_id"))
         clear_user_state(user_id)
         await query.edit_message_text(
             f"✅ Напоминание создано!\n\n"
@@ -583,7 +632,7 @@ async def handle_reminder_day_callback(update: Update, context: ContextTypes.DEF
     if data == "day_quick_3h":
         remind_at = now + timedelta(hours=3)
         user_time = convert_server_time_to_user(remind_at, user_tz)
-        db.create_reminder(user_id, pet["id"], user_data["text"], remind_at)
+        db.create_reminder(user_id, reminder_pet_id, user_data["text"], remind_at, family_id=user_data.get("family_id"))
         clear_user_state(user_id)
         await query.edit_message_text(
             f"✅ Напоминание создано!\n\n"
@@ -705,7 +754,8 @@ async def handle_reminder_time_callback(update: Update, context: ContextTypes.DE
 
     remind_at = now + time_deltas.get(time_choice, timedelta(hours=1))
 
-    db.create_reminder(user_id, pet["id"], reminder_text, remind_at)
+    reminder_pet_id = user_data.get("family_pet_id") or pet["id"]
+    db.create_reminder(user_id, reminder_pet_id, reminder_text, remind_at, family_id=user_data.get("family_id"))
     clear_user_state(user_id)
 
     time_str = remind_at.strftime("%d.%m в %H:%M")
@@ -748,15 +798,17 @@ async def handle_recurring_callback(update: Update, context: ContextTypes.DEFAUL
     server_remind_at = convert_user_time_to_server(user_remind_at, user_tz)
 
     # Создаём напоминание
+    reminder_pet_id = user_data.get("family_pet_id") or pet["id"]
     db.create_reminder(
         user_id=user_id,
-        pet_id=pet["id"],
+        pet_id=reminder_pet_id,
         text=user_data["text"],
         remind_at=server_remind_at,
         day_of_week=user_data["day"],
         time_of_day=user_data["time"],
         is_recurring=is_recurring,
-        is_daily=is_daily
+        is_daily=is_daily,
+        family_id=user_data.get("family_id")
     )
     clear_user_state(user_id)
 
@@ -841,71 +893,21 @@ async def handle_reminder_action(update: Update, context: ContextTypes.DEFAULT_T
 async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Команда /history — просмотр истории"""
     user_id = update.effective_user.id
-    
+
     pet = db.get_pet(user_id)
     if not pet:
         await update.message.reply_text(
             "Сначала добавь питомца!\nНапиши /start"
         )
         return
-    
-    records = db.get_all_records(pet["id"])
-    
-    if not records:
-        await update.message.reply_text(
-            f"У {pet['name']} пока нет записей.\n"
-            f"Присылай фото и заметки — я всё сохраню!"
-        )
-        return
-    
-    # Формируем красивую ленту с тегами
-    entries = []
-    for record in records:
-        try:
-            dt = datetime.fromisoformat(record["created_at"])
-            date_str = dt.strftime("%d.%m.%Y")
-            time_str = dt.strftime("%H:%M")
-        except Exception:
-            date_str = record.get("created_at", "")[:10]
-            time_str = ""
-        tag_value = record.get("tag")
-        if tag_value:
-            tag_str = f"🏷 #{tag_value}"
-        else:
-            tag_str = "🏷 без тега"
-        
-        text = record.get("text") or ""
-        photo_id = record.get("photo_id")
-        if text:
-            preview = text if len(text) <= 90 else text[:87] + "..."
-            if photo_id:
-                content_line = f"🖼 + ✏️ {preview}"
-            else:
-                content_line = f"✏️ {preview}"
-        else:
-            if photo_id:
-                content_line = "🖼 Фото без подписи"
-            else:
-                content_line = "—"
-        
-        entry = (
-            f"━━━━━━━━━━━━\n"
-            f"📅 {date_str} {time_str}\n"
-            f"{content_line}\n"
-            f"{tag_str}"
-        )
-        entries.append(entry)
-    
-    header = f"📜 История заметок {pet['name']}:\n"
-    # Разбиваем историю на несколько сообщений, чтобы не упереться в лимит Telegram
-    chunk = header + "\n"
-    for entry in entries:
-        if len(chunk) + len(entry) + 2 > 3500:
-            await update.message.reply_text(chunk.rstrip())
-            chunk = ""
-        chunk += entry + "\n\n"
-    if chunk.strip():
-        await update.message.reply_text(chunk.rstrip())
+
+    # Всегда показываем выбор контекста
+    keyboard = [
+        [InlineKeyboardButton("👨‍👩‍👧‍👦 История семьи", callback_data="history_family")],
+        [InlineKeyboardButton("👤 Твоя история", callback_data="history_personal")],
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text("📋 История\n\nВыбери раздел:", reply_markup=reply_markup)
 
 
 async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1185,9 +1187,18 @@ async def handle_manage_reminder_callback(update: Update, context: ContextTypes.
     data = query.data
 
     if data == "new_reminder":
-        # Начинаем создание нового напоминания
-        set_user_state(user_id, STATE_REMINDER_TEXT)
-        await query.edit_message_text("Что нужно напомнить?")
+        # Если в семье — показать выбор scope
+        family = db.get_user_family(user_id)
+        if family:
+            keyboard = [
+                [InlineKeyboardButton("👤 Для себя", callback_data="scope_reminder_personal")],
+                [InlineKeyboardButton("👨‍👩‍👧‍👦 Для семьи", callback_data="scope_reminder_family")],
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await query.edit_message_text("Кому напоминание?", reply_markup=reply_markup)
+        else:
+            set_user_state(user_id, STATE_REMINDER_TEXT)
+            await query.edit_message_text("Что нужно напомнить?")
         return
 
     if data.startswith("manage_"):
@@ -1532,12 +1543,23 @@ async def handle_edit_time_input(update: Update, context: ContextTypes.DEFAULT_T
 async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Команда /export — экспорт истории в PDF"""
     user_id = update.effective_user.id
-    
+
     pet = db.get_pet(user_id)
     if not pet:
         await update.message.reply_text(
             "Сначала добавь питомца!\nНапиши /start"
         )
+        return
+
+    # Если в семье — показать выбор
+    family = db.get_user_family(user_id)
+    if family:
+        keyboard = [
+            [InlineKeyboardButton("👤 Мой PDF", callback_data="export_personal")],
+            [InlineKeyboardButton("👨‍👩‍👧‍👦 Семейный PDF", callback_data="export_family")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text("Какой отчёт экспортировать?", reply_markup=reply_markup)
         return
 
     await update.message.reply_text(
@@ -1559,6 +1581,18 @@ async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Не удалось скачать фото питомца для PDF: {e}")
             pet_photo_path = None
+
+    # Скачиваем фото из заметок для встраивания в PDF
+    for record in records:
+        rec_photo_id = record.get("photo_id")
+        if rec_photo_id:
+            try:
+                file = await context.bot.get_file(rec_photo_id)
+                rec_photo_path = f"/tmp/record_{record['id']}_photo.jpg"
+                await file.download_to_drive(rec_photo_path)
+                record["photo_path"] = rec_photo_path
+            except Exception as e:
+                logger.error(f"Не удалось скачать фото заметки {record['id']}: {e}")
 
     # Генерируем PDF отчёт
     pdf_path = generate_pdf_report(pet, records, reminders, pet_photo_path)
@@ -1878,18 +1912,26 @@ async def handle_menu_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "Сначала добавь питомца!\nНапиши /start"
             )
             return True
-        set_user_state(user_id, STATE_NOTE_TEXT)
+        # Всегда показываем выбор контекста
+        keyboard = [
+            [InlineKeyboardButton("👨‍👩‍👧‍👦 Заметка для семьи", callback_data="scope_note_family")],
+            [InlineKeyboardButton("👤 Заметка для себя", callback_data="scope_note_personal")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
         await update.message.reply_text(
-            "✏️ Отправь текст заметки или фото с подписью.\n\n"
-            "После этого я предложу выбрать тег."
+            "📝 Заметка\n\nВыбери раздел:",
+            reply_markup=reply_markup
         )
+        return True
+    elif text == "👨‍👩‍👧‍👦 Семья":
+        await family_command(update, context)
         return True
 
     return False
 
 
 async def reminders_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Меню напоминаний"""
+    """Меню напоминаний — выбор контекста"""
     user_id = update.effective_user.id
 
     pet = db.get_pet(user_id)
@@ -1900,19 +1942,15 @@ async def reminders_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Получаем количество активных напоминаний
-    reminders = db.get_all_user_reminders(user_id)
-    count = len(reminders)
-
+    # Всегда показываем выбор контекста
     keyboard = [
-        [InlineKeyboardButton("➕ Создать напоминание", callback_data="menu_new_reminder")],
-        [InlineKeyboardButton(f"📋 Мои напоминания ({count})", callback_data="menu_my_reminders")],
+        [InlineKeyboardButton("👨‍👩‍👧‍👦 Напоминания для семьи", callback_data="reminders_scope_family")],
+        [InlineKeyboardButton("👤 Напоминания для себя", callback_data="reminders_scope_personal")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await update.message.reply_text(
-        "🔔 Напоминания\n\n"
-        "Выбери действие:",
+        "🔔 Напоминания\n\nВыбери раздел:",
         reply_markup=reply_markup
     )
 
@@ -1925,9 +1963,91 @@ async def handle_reminders_menu_callback(update: Update, context: ContextTypes.D
     user_id = query.from_user.id
     data = query.data
 
+    # --- Scope choice ---
+    if data == "reminders_scope_personal":
+        # Показываем личное меню напоминаний
+        reminders = db.get_all_user_reminders(user_id)
+        count = len(reminders)
+        keyboard = [
+            [InlineKeyboardButton("➕ Создать напоминание", callback_data="menu_new_reminder")],
+            [InlineKeyboardButton(f"📋 Мои напоминания ({count})", callback_data="menu_my_reminders")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            "🔔 Напоминания для себя\n\nВыбери действие:",
+            reply_markup=reply_markup
+        )
+        return
+
+    if data == "reminders_scope_family":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        keyboard = [
+            [InlineKeyboardButton("➕ Создать напоминание", callback_data="menu_new_family_reminder")],
+            [InlineKeyboardButton("📋 Напоминания семьи", callback_data="menu_family_reminders_list")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            f"🔔 Напоминания для семьи «{family['name']}»\n\nВыбери действие:",
+            reply_markup=reply_markup
+        )
+        return
+
+    # --- Personal reminder actions ---
     if data == "menu_new_reminder":
         set_user_state(user_id, STATE_REMINDER_TEXT)
         await query.edit_message_text("Что нужно напомнить?")
+        return
+
+    if data == "menu_new_family_reminder":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        set_user_state(user_id, STATE_REMINDER_TEXT, {"family_id": family["id"], "family_pet_id": head_pet["id"]})
+        await query.edit_message_text(
+            f"Напоминание для {head_pet['name']} (семья «{family['name']}»).\n\n"
+            f"Что нужно напомнить?"
+        )
+        return
+
+    if data == "menu_family_reminders_list":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        reminders = db.get_family_reminders_history(family["id"], limit=20)
+        if not reminders:
+            keyboard = [
+                [InlineKeyboardButton("➕ Создать напоминание", callback_data="menu_new_family_reminder")],
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await query.edit_message_text(
+                "У семьи пока нет напоминаний.",
+                reply_markup=reply_markup
+            )
+            return
+        text = f"🔔 Напоминания семьи «{family['name']}»:\n\n"
+        for r in reminders[:15]:
+            status_emoji = "✅" if r["status"] == "выполнено" else "⏭" if r["status"] == "пропущено" else "⏳"
+            pet_name = r.get("pet_name", "")
+            text += f"— {r['text'][:30]} · {status_emoji} {r['status']} ({pet_name})\n"
+        keyboard = [
+            [InlineKeyboardButton("➕ Создать напоминание", callback_data="menu_new_family_reminder")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(text, reply_markup=reply_markup)
+        return
 
     elif data == "menu_my_reminders":
         reminders = db.get_all_user_reminders(user_id)
@@ -1985,8 +2105,7 @@ async def handle_reminders_menu_callback(update: Update, context: ContextTypes.D
         reply_markup = InlineKeyboardMarkup(keyboard)
 
         await query.edit_message_text(
-            "🔔 Напоминания\n\n"
-            "Выбери действие:",
+            "🔔 Напоминания для себя\n\nВыбери действие:",
             reply_markup=reply_markup
         )
 
@@ -1994,6 +2113,10 @@ async def handle_reminders_menu_callback(update: Update, context: ContextTypes.D
 async def handle_record(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработка записей (текст/фото)"""
     user_id = update.effective_user.id
+
+    # Трекинг username
+    db.upsert_username(user_id, update.effective_user.username)
+    await check_and_notify_invitations(update, context)
 
     # Проверяем кнопки меню
     if update.message.text and await handle_menu_buttons(update, context):
@@ -2037,20 +2160,34 @@ async def handle_record(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == STATE_EDIT_PET_NAME:
         await handle_edit_pet_name(update, context)
         return
-    
+
+    if state == STATE_FAMILY_CREATE_NAME:
+        await handle_family_create_name(update, context)
+        return
+
+    if state == STATE_FAMILY_ADD_MEMBER:
+        await handle_family_add_member(update, context)
+        return
+
+    if state == STATE_FAMILY_RENAME:
+        await handle_family_rename(update, context)
+        return
+
     if state == STATE_NOTE_TEXT:
         # Пришёл контент заметки для явного сохранения
+        existing_data = get_user_data(user_id)
+        family_id = existing_data.get("family_id") if existing_data else None
         text = update.message.text or update.message.caption or ""
         photo_id = None
         if update.message.photo:
             photo_id = update.message.photo[-1].file_id
-        
+
         if not text and not photo_id:
             await update.message.reply_text("Отправь текст или фото для заметки.")
             return
-        
+
         # Сохраняем временно в state и просим выбрать тег
-        set_user_state(user_id, STATE_NOTE_TEXT, {"text": text, "photo_id": photo_id})
+        set_user_state(user_id, STATE_NOTE_TEXT, {"text": text, "photo_id": photo_id, "family_id": family_id})
         
         preview = text if text and len(text) <= 70 else (text[:67] + "...") if text else "без текста"
         
@@ -2133,20 +2270,27 @@ async def handle_note_tag_callback(update: Update, context: ContextTypes.DEFAULT
         clear_user_state(user_id)
         return
 
-    pet = db.get_pet(user_id)
-    if not pet:
-        await query.edit_message_text(
-            "Сначала добавь питомца!\nНапиши /start"
-        )
-        clear_user_state(user_id)
-        return
-
     text = user_data.get("text") or ""
     photo_id = user_data.get("photo_id")
+    family_id = user_data.get("family_id")
+    family_pet_id = user_data.get("family_pet_id")
+
+    # Определяем pet_id: если семейная заметка — используем питомца главы
+    if family_pet_id:
+        pet_id = family_pet_id
+    else:
+        pet = db.get_pet(user_id)
+        if not pet:
+            await query.edit_message_text(
+                "Сначала добавь питомца!\nНапиши /start"
+            )
+            clear_user_state(user_id)
+            return
+        pet_id = pet["id"]
 
     if data == "note_tag_custom":
         # Переходим к вводу собственного тега
-        set_user_state(user_id, STATE_NOTE_TAG, {"text": text, "photo_id": photo_id})
+        set_user_state(user_id, STATE_NOTE_TAG, {"text": text, "photo_id": photo_id, "family_id": family_id, "family_pet_id": family_pet_id})
         await query.edit_message_text(
             "Введи название тега для этой заметки.\n\n"
             "Например: «контроль веса», «сон», «игры»."
@@ -2158,7 +2302,7 @@ async def handle_note_tag_callback(update: Update, context: ContextTypes.DEFAULT
     else:
         tag = data.replace("note_tag_", "")
 
-    db.create_record(pet["id"], text, photo_id, tag)
+    db.create_record(pet_id, text, photo_id, tag, family_id=family_id)
     clear_user_state(user_id)
 
     tag_text = f"🏷 #{tag}" if tag else "🏷 без тега"
@@ -2188,22 +2332,708 @@ async def handle_note_custom_tag_input(update: Update, context: ContextTypes.DEF
         clear_user_state(user_id)
         return
 
-    pet = db.get_pet(user_id)
-    if not pet:
-        await update.message.reply_text(
-            "Сначала добавь питомца!\nНапиши /start"
-        )
-        clear_user_state(user_id)
-        return
-
     text = user_data.get("text") or ""
     photo_id = user_data.get("photo_id")
+    family_id = user_data.get("family_id")
+    family_pet_id = user_data.get("family_pet_id")
 
-    db.create_record(pet["id"], text, photo_id, tag)
+    if family_pet_id:
+        pet_id = family_pet_id
+    else:
+        pet = db.get_pet(user_id)
+        if not pet:
+            await update.message.reply_text(
+                "Сначала добавь питомца!\nНапиши /start"
+            )
+            clear_user_state(user_id)
+            return
+        pet_id = pet["id"]
+
+    db.create_record(pet_id, text, photo_id, tag, family_id=family_id)
     clear_user_state(user_id)
 
     await update.message.reply_text(
         f"✅ Заметка сохранена.\n🏷 #{tag}"
+    )
+
+
+async def family_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Главное меню семьи"""
+    user_id = update.effective_user.id
+
+    pet = db.get_pet(user_id)
+    if not pet:
+        await update.message.reply_text("Сначала добавь питомца!\nНапиши /start")
+        return
+
+    family = db.get_user_family(user_id)
+
+    if not family:
+        keyboard = [
+            [InlineKeyboardButton("➕ Создать семью", callback_data="family_create")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_text(
+            "👨‍👩‍👧‍👦 Семья\n\n"
+            "Ты пока не состоишь в семье.\n\n"
+            "Создай семью, чтобы делиться заметками и напоминаниями с близкими.\n"
+            "После создания ты сможешь пригласить участников по @username.",
+            reply_markup=reply_markup
+        )
+        return
+
+    members = db.get_family_members(family["id"])
+    members_text = ""
+    for m in members:
+        role_icon = "👑" if m["role"] == "head" else "👤"
+        uname = f"@{m['username']}" if m.get("username") else f"id:{m['user_id']}"
+        members_text += f"  {role_icon} {uname}\n"
+
+    text = (
+        f"👨‍👩‍👧‍👦 Семья «{family['name']}»\n\n"
+        f"Участники:\n{members_text}"
+    )
+
+    keyboard = []
+    if family["role"] == "head":
+        keyboard.append([InlineKeyboardButton("➕ Добавить участника", callback_data="family_add")])
+        keyboard.append([InlineKeyboardButton("✏️ Переименовать", callback_data="family_rename")])
+        keyboard.append([InlineKeyboardButton("🐾 Питомцы семьи", callback_data="family_pets")])
+        if len(members) > 1:
+            keyboard.append([InlineKeyboardButton("❌ Удалить участника", callback_data="family_remove")])
+        keyboard.append([InlineKeyboardButton("🗑 Распустить семью", callback_data="family_disband")])
+    else:
+        keyboard.append([InlineKeyboardButton("🐾 Питомцы семьи", callback_data="family_pets")])
+        keyboard.append([InlineKeyboardButton("🚪 Покинуть семью", callback_data="family_leave")])
+
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text(text, reply_markup=reply_markup)
+
+
+async def handle_family_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка inline-кнопок семьи"""
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    data = query.data
+
+    if data == "family_create":
+        set_user_state(user_id, STATE_FAMILY_CREATE_NAME)
+        await query.edit_message_text(
+            "Придумай название для своей семьи.\n\n"
+            "Например: «Семья Ивановых» или «Наши котики»."
+        )
+        return
+
+    if data == "family_add":
+        family = db.get_user_family(user_id)
+        if not family or family["role"] != "head":
+            await query.edit_message_text("Только глава семьи может приглашать участников.")
+            return
+        set_user_state(user_id, STATE_FAMILY_ADD_MEMBER)
+        await query.edit_message_text(
+            "Введи @username пользователя, которого хочешь пригласить.\n\n"
+            "Например: @ivan_petrov"
+        )
+        return
+
+    if data == "family_rename":
+        family = db.get_user_family(user_id)
+        if not family or family["role"] != "head":
+            await query.edit_message_text("Только глава семьи может переименовывать семью.")
+            return
+        set_user_state(user_id, STATE_FAMILY_RENAME)
+        await query.edit_message_text(
+            f"Текущее название: «{family['name']}»\n\n"
+            f"Введи новое название семьи:"
+        )
+        return
+
+    if data == "family_remove":
+        family = db.get_user_family(user_id)
+        if not family or family["role"] != "head":
+            await query.edit_message_text("Только глава семьи может удалять участников.")
+            return
+        members = db.get_family_members(family["id"])
+        keyboard = []
+        for m in members:
+            if m["user_id"] == user_id:
+                continue
+            uname = f"@{m['username']}" if m.get("username") else f"id:{m['user_id']}"
+            keyboard.append([
+                InlineKeyboardButton(f"❌ {uname}", callback_data=f"family_remove_{m['user_id']}")
+            ])
+        keyboard.append([InlineKeyboardButton("« Назад", callback_data="family_back")])
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text("Кого удалить из семьи?", reply_markup=reply_markup)
+        return
+
+    if data.startswith("family_remove_"):
+        target_user_id = int(data.replace("family_remove_", ""))
+        family = db.get_user_family(user_id)
+        if not family or family["role"] != "head":
+            await query.edit_message_text("Нет прав.")
+            return
+        db.remove_family_member(family["id"], target_user_id)
+        # Уведомляем удалённого участника
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=f"Тебя исключили из семьи «{family['name']}»."
+            )
+        except Exception:
+            pass
+        await query.edit_message_text(
+            f"✅ Участник удалён из семьи.\n\n"
+            f"Используй кнопку «👨‍👩‍👧‍👦 Семья» для управления."
+        )
+        return
+
+    if data == "family_disband":
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Да, распустить", callback_data="family_disband_confirm"),
+                InlineKeyboardButton("❌ Отмена", callback_data="family_back"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            "⚠️ Распустить семью?\n\n"
+            "Все участники будут удалены.\n"
+            "Семейные записи станут личными.\n"
+            "Это действие нельзя отменить!",
+            reply_markup=reply_markup
+        )
+        return
+
+    if data == "family_disband_confirm":
+        family = db.get_user_family(user_id)
+        if not family or family["role"] != "head":
+            await query.edit_message_text("Нет прав.")
+            return
+        members = db.get_family_members(family["id"])
+        family_name = family["name"]
+        db.delete_family(family["id"])
+        # Уведомляем всех бывших участников (кроме главы)
+        for m in members:
+            if m["user_id"] == user_id:
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=m["user_id"],
+                    text=f"Семья «{family_name}» была распущена."
+                )
+            except Exception:
+                pass
+        await query.edit_message_text(f"🗑 Семья «{family_name}» распущена.")
+        return
+
+    if data == "family_leave":
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Да, покинуть", callback_data="family_leave_confirm"),
+                InlineKeyboardButton("❌ Отмена", callback_data="family_back"),
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            "Покинуть семью?\n\n"
+            "Ты больше не будешь видеть семейные записи.",
+            reply_markup=reply_markup
+        )
+        return
+
+    if data == "family_leave_confirm":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        family_name = family["name"]
+        db.remove_family_member(family["id"], user_id)
+        # Уведомляем главу
+        try:
+            await context.bot.send_message(
+                chat_id=family["head_user_id"],
+                text=f"Участник покинул семью «{family_name}»."
+            )
+        except Exception:
+            pass
+        await query.edit_message_text(f"🚪 Ты покинул семью «{family_name}».")
+        return
+
+    if data == "family_pets":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        details = [f"🐾 {head_pet['name']}"]
+        details.append(f"Тип: {head_pet.get('type', '')}")
+        gender_map = {"м": "мальчик", "ж": "девочка"}
+        if head_pet.get("gender"):
+            details.append(f"Пол: {gender_map.get(head_pet['gender'], head_pet['gender'])}")
+        if head_pet.get("breed"):
+            details.append(f"Порода: {head_pet['breed']}")
+        if head_pet.get("birth_date"):
+            details.append(f"Дата рождения: {head_pet['birth_date']}")
+        if head_pet.get("weight") is not None:
+            details.append(f"Вес: {head_pet['weight']} кг")
+        if head_pet.get("vaccinations"):
+            details.append(f"Вакцинация: {head_pet['vaccinations']}")
+        if head_pet.get("owner_name"):
+            details.append(f"Владелец: {head_pet['owner_name']}")
+        text = f"Питомец семьи «{family['name']}»:\n\n" + "\n".join(details)
+        await query.edit_message_text(text)
+        return
+
+    if data == "family_back":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        members = db.get_family_members(family["id"])
+        members_text = ""
+        for m in members:
+            role_icon = "👑" if m["role"] == "head" else "👤"
+            uname = f"@{m['username']}" if m.get("username") else f"id:{m['user_id']}"
+            members_text += f"  {role_icon} {uname}\n"
+        text = (
+            f"👨‍👩‍👧‍👦 Семья «{family['name']}»\n\n"
+            f"Участники:\n{members_text}"
+        )
+        keyboard = []
+        if family["role"] == "head":
+            keyboard.append([InlineKeyboardButton("➕ Добавить участника", callback_data="family_add")])
+            keyboard.append([InlineKeyboardButton("✏️ Переименовать", callback_data="family_rename")])
+            keyboard.append([InlineKeyboardButton("🐾 Питомцы семьи", callback_data="family_pets")])
+            if len(members) > 1:
+                keyboard.append([InlineKeyboardButton("❌ Удалить участника", callback_data="family_remove")])
+            keyboard.append([InlineKeyboardButton("🗑 Распустить семью", callback_data="family_disband")])
+        else:
+            keyboard.append([InlineKeyboardButton("🐾 Питомцы семьи", callback_data="family_pets")])
+            keyboard.append([InlineKeyboardButton("🚪 Покинуть семью", callback_data="family_leave")])
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(text, reply_markup=reply_markup)
+        return
+
+
+async def handle_invitation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка принятия/отклонения приглашений"""
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    data = query.data
+
+    if data.startswith("fam_invite_accept_"):
+        invitation_id = int(data.replace("fam_invite_accept_", ""))
+        inv = db.get_invitation_by_id(invitation_id)
+        if not inv or inv["status"] != "pending":
+            await query.edit_message_text("Приглашение больше не действительно.")
+            return
+        # Проверяем, не состоит ли уже в семье
+        existing = db.get_user_family(user_id)
+        if existing:
+            await query.edit_message_text(
+                f"Ты уже состоишь в семье «{existing['name']}».\n"
+                f"Сначала покинь её, чтобы принять новое приглашение."
+            )
+            return
+        db.accept_invitation(invitation_id, user_id)
+        await query.edit_message_text(
+            f"✅ Ты присоединился к семье «{inv['family_name']}»!\n\n"
+            f"Теперь при создании заметок и напоминаний можно выбирать «Для семьи»."
+        )
+        # Уведомляем главу
+        try:
+            username = query.from_user.username or query.from_user.first_name
+            await context.bot.send_message(
+                chat_id=inv["head_user_id"],
+                text=f"✅ @{username} принял(а) приглашение в семью «{inv['family_name']}»!"
+            )
+        except Exception:
+            pass
+        return
+
+    if data.startswith("fam_invite_decline_"):
+        invitation_id = int(data.replace("fam_invite_decline_", ""))
+        db.decline_invitation(invitation_id)
+        await query.edit_message_text("Приглашение отклонено.")
+        return
+
+
+async def handle_scope_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка выбора scope: для себя / для семьи"""
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    data = query.data
+
+    if data == "scope_note_personal":
+        set_user_state(user_id, STATE_NOTE_TEXT, {"family_id": None})
+        await query.edit_message_text(
+            "✏️ Отправь текст заметки или фото с подписью.\n\n"
+            "После этого я предложу выбрать тег."
+        )
+        return
+
+    if data == "scope_note_family":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        set_user_state(user_id, STATE_NOTE_TEXT, {"family_id": family["id"], "family_pet_id": head_pet["id"]})
+        await query.edit_message_text(
+            f"✏️ Заметка для {head_pet['name']} (семья «{family['name']}»).\n\n"
+            f"Отправь текст заметки или фото с подписью.\n"
+            f"После этого я предложу выбрать тег."
+        )
+        return
+
+    if data == "scope_reminder_personal":
+        set_user_state(user_id, STATE_REMINDER_TEXT, {"family_id": None})
+        await query.edit_message_text("Что нужно напомнить?")
+        return
+
+    if data == "scope_reminder_family":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        set_user_state(user_id, STATE_REMINDER_TEXT, {"family_id": family["id"], "family_pet_id": head_pet["id"]})
+        await query.edit_message_text(
+            f"Напоминание для {head_pet['name']} (семья «{family['name']}»).\n\n"
+            f"Что нужно напомнить?"
+        )
+        return
+
+    # History scope
+    if data == "history_personal":
+        pet = db.get_pet(user_id)
+        if not pet:
+            await query.edit_message_text("У тебя нет питомца.")
+            return
+        records = db.get_all_records(pet["id"])
+        if not records:
+            await query.edit_message_text(
+                f"У {pet['name']} пока нет записей.\n"
+                f"Присылай фото и заметки — я всё сохраню!"
+            )
+            return
+        # Формируем красивую ленту с тегами
+        entries = []
+        for record in records:
+            try:
+                dt = datetime.fromisoformat(record["created_at"])
+                date_str = dt.strftime("%d.%m.%Y")
+                time_str = dt.strftime("%H:%M")
+            except Exception:
+                date_str = record.get("created_at", "")[:10]
+                time_str = ""
+            tag_value = record.get("tag")
+            tag_str = f"🏷 #{tag_value}" if tag_value else "🏷 без тега"
+            rec_text = record.get("text") or ""
+            photo_id = record.get("photo_id")
+            if rec_text:
+                preview = rec_text if len(rec_text) <= 90 else rec_text[:87] + "..."
+                content_line = f"🖼 + ✏️ {preview}" if photo_id else f"✏️ {preview}"
+            else:
+                content_line = "🖼 Фото без подписи" if photo_id else "—"
+            entry = (
+                f"━━━━━━━━━━━━\n"
+                f"📅 {date_str} {time_str}\n"
+                f"{content_line}\n"
+                f"{tag_str}"
+            )
+            entries.append(entry)
+        header = f"📜 История заметок {pet['name']}:\n"
+        await query.edit_message_text(header)
+        chunk = ""
+        for i, record in enumerate(records):
+            entry = entries[i]
+            photo_id = record.get("photo_id")
+            if photo_id:
+                if chunk.strip():
+                    await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+                    chunk = ""
+                caption = entry.replace("━━━━━━━━━━━━\n", "").strip()
+                try:
+                    await context.bot.send_photo(chat_id=user_id, photo=photo_id, caption=caption)
+                except Exception:
+                    chunk += entry + "\n\n"
+            else:
+                if len(chunk) + len(entry) + 2 > 3500:
+                    await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+                    chunk = ""
+                chunk += entry + "\n\n"
+        if chunk.strip():
+            await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+        return
+
+    if data == "history_family":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        records = db.get_family_records(family["id"], limit=30)
+        if not records:
+            await query.edit_message_text(f"У {head_pet['name']} пока нет семейных записей.")
+            return
+        # Формируем записи с фото как в основной истории
+        header = f"📜 Записи {head_pet['name']} (семья «{family['name']}»):\n\n"
+        await query.edit_message_text(header.rstrip())
+        chunk = ""
+        for record in records:
+            try:
+                dt = datetime.fromisoformat(record["created_at"])
+                date_str = dt.strftime("%d.%m.%Y %H:%M")
+            except Exception:
+                date_str = record.get("created_at", "")[:10]
+            tag = f" 🏷#{record['tag']}" if record.get("tag") else ""
+            rec_text = record.get("text") or ""
+            preview = rec_text if len(rec_text) <= 90 else rec_text[:87] + "..."
+            photo_id = record.get("photo_id")
+            if photo_id:
+                content_line = f"🖼 + ✏️ {preview}" if preview else "🖼 Фото без подписи"
+            else:
+                content_line = f"✏️ {preview}" if preview else "—"
+            entry = f"━━━━━━━━━━━━\n📅 {date_str}\n{content_line}\n{tag}"
+            if photo_id:
+                if chunk.strip():
+                    await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+                    chunk = ""
+                caption = entry.replace("━━━━━━━━━━━━\n", "").strip()
+                try:
+                    await context.bot.send_photo(chat_id=user_id, photo=photo_id, caption=caption)
+                except Exception:
+                    chunk += entry + "\n\n"
+            else:
+                if len(chunk) + len(entry) + 2 > 3500:
+                    await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+                    chunk = ""
+                chunk += entry + "\n\n"
+        if chunk.strip():
+            await context.bot.send_message(chat_id=user_id, text=chunk.rstrip())
+        return
+
+    # Export scope
+    if data == "export_personal":
+        # Вызываем обычный export (через message reply не доступен, отправим сообщением)
+        pet = db.get_pet(user_id)
+        if not pet:
+            await query.edit_message_text("У тебя нет питомца.")
+            return
+        await query.edit_message_text("Подготавливаю личный PDF...")
+        records = db.get_all_records(pet["id"])
+        reminders = db.get_reminders_history(pet["id"], limit=50)
+
+        pet_photo_path = None
+        photo_id = pet.get("photo_id")
+        if photo_id:
+            try:
+                file = await context.bot.get_file(photo_id)
+                pet_photo_path = f"/tmp/pet_{pet['id']}_avatar.jpg"
+                await file.download_to_drive(pet_photo_path)
+            except Exception:
+                pet_photo_path = None
+
+        for record in records:
+            rec_photo_id = record.get("photo_id")
+            if rec_photo_id:
+                try:
+                    file = await context.bot.get_file(rec_photo_id)
+                    rec_photo_path = f"/tmp/record_{record['id']}_photo.jpg"
+                    await file.download_to_drive(rec_photo_path)
+                    record["photo_path"] = rec_photo_path
+                except Exception:
+                    pass
+
+        pdf_path = generate_pdf_report(pet, records, reminders, pet_photo_path)
+        try:
+            with open(pdf_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=user_id,
+                    document=InputFile(f, filename=Path(pdf_path).name),
+                    caption="📄 Личный отчёт в PDF"
+                )
+        except Exception as e:
+            logger.error(f"Ошибка при отправке PDF: {e}")
+            await context.bot.send_message(chat_id=user_id, text="⚠️ Не удалось отправить PDF.")
+        return
+
+    if data == "export_family":
+        family = db.get_user_family(user_id)
+        if not family:
+            await query.edit_message_text("У вас нет созданной семьи.")
+            return
+        head_pet = db.get_pet(family["head_user_id"])
+        if not head_pet:
+            await query.edit_message_text("У главы семьи нет питомца.")
+            return
+        await query.edit_message_text(f"Подготавливаю PDF для {head_pet['name']}...")
+        records = db.get_all_records(head_pet["id"])
+        reminders = db.get_reminders_history(head_pet["id"], limit=50)
+        photo_path = None
+        if head_pet.get("photo_id"):
+            try:
+                file = await context.bot.get_file(head_pet["photo_id"])
+                photo_path = f"/tmp/pet_{head_pet['id']}_avatar.jpg"
+                await file.download_to_drive(photo_path)
+            except Exception:
+                photo_path = None
+        for record in records:
+            rec_photo_id = record.get("photo_id")
+            if rec_photo_id:
+                try:
+                    file = await context.bot.get_file(rec_photo_id)
+                    rec_photo_path = f"/tmp/record_{record['id']}_photo.jpg"
+                    await file.download_to_drive(rec_photo_path)
+                    record["photo_path"] = rec_photo_path
+                except Exception:
+                    pass
+        pets_data = [{"pet": head_pet, "records": records, "reminders": reminders, "photo_path": photo_path}]
+        pdf_path = generate_family_pdf_report(family["name"], pets_data)
+        try:
+            with open(pdf_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=user_id,
+                    document=InputFile(f, filename=Path(pdf_path).name),
+                    caption=f"📄 Отчёт {head_pet['name']} (семья «{family['name']}»)"
+                )
+        except Exception as e:
+            logger.error(f"Ошибка при отправке семейного PDF: {e}")
+            await context.bot.send_message(chat_id=user_id, text="⚠️ Не удалось отправить PDF.")
+        return
+
+
+async def handle_family_create_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ввода названия семьи"""
+    user_id = update.effective_user.id
+    name = update.message.text.strip()
+
+    if len(name) > 50:
+        await update.message.reply_text("Название слишком длинное. Максимум 50 символов.")
+        return
+
+    # Проверяем, не состоит ли уже в семье
+    existing = db.get_user_family(user_id)
+    if existing:
+        clear_user_state(user_id)
+        await update.message.reply_text(
+            f"Ты уже состоишь в семье «{existing['name']}».",
+            reply_markup=get_main_menu_keyboard()
+        )
+        return
+
+    family_id = db.create_family(name, user_id)
+    clear_user_state(user_id)
+    await update.message.reply_text(
+        f"✅ Семья «{name}» создана!\n\n"
+        f"Теперь ты можешь пригласить участников.\n"
+        f"Нажми «👨‍👩‍👧‍👦 Семья» → «Добавить участника».",
+        reply_markup=get_main_menu_keyboard()
+    )
+
+
+async def handle_family_add_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ввода @username для приглашения"""
+    user_id = update.effective_user.id
+    raw = update.message.text.strip()
+
+    username = raw.lower().lstrip("@")
+    if not username:
+        await update.message.reply_text("Введи @username пользователя.")
+        return
+
+    family = db.get_user_family(user_id)
+    if not family or family["role"] != "head":
+        clear_user_state(user_id)
+        await update.message.reply_text("Только глава семьи может приглашать участников.")
+        return
+
+    # Нельзя пригласить самого себя
+    own_username = (update.effective_user.username or "").lower()
+    if username == own_username:
+        await update.message.reply_text("Нельзя пригласить самого себя.")
+        return
+
+    # Проверяем дубли
+    if db.has_pending_invitation(family["id"], username):
+        await update.message.reply_text(f"Приглашение для @{username} уже отправлено.")
+        clear_user_state(user_id)
+        return
+
+    # Проверяем, не является ли уже участником
+    members = db.get_family_members(family["id"])
+    for m in members:
+        if m.get("username") == username:
+            await update.message.reply_text(f"@{username} уже в семье.")
+            clear_user_state(user_id)
+            return
+
+    inv_id = db.create_invitation(family["id"], username, user_id)
+    clear_user_state(user_id)
+
+    await update.message.reply_text(
+        f"✅ Приглашение отправлено для @{username}.\n\n"
+        f"Когда этот пользователь напишет боту, он получит уведомление.",
+        reply_markup=get_main_menu_keyboard()
+    )
+
+    # Если пользователь уже известен — сразу уведомим
+    target_user_id = db.get_user_id_by_username(username)
+    if target_user_id:
+        keyboard = [
+            [InlineKeyboardButton("✅ Принять", callback_data=f"fam_invite_accept_{inv_id}")],
+            [InlineKeyboardButton("❌ Отклонить", callback_data=f"fam_invite_decline_{inv_id}")],
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=f"👨‍👩‍👧‍👦 Тебя приглашают в семью «{family['name']}»!\n\n"
+                     f"Принять приглашение?",
+                reply_markup=reply_markup
+            )
+            db.mark_invitation_notified(inv_id)
+        except Exception as e:
+            logger.error(f"Не удалось уведомить @{username}: {e}")
+
+
+async def handle_family_rename(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ввода нового названия семьи"""
+    user_id = update.effective_user.id
+    new_name = update.message.text.strip()
+
+    if len(new_name) > 50:
+        await update.message.reply_text("Название слишком длинное. Максимум 50 символов.")
+        return
+
+    family = db.get_user_family(user_id)
+    if not family or family["role"] != "head":
+        clear_user_state(user_id)
+        await update.message.reply_text("Только глава семьи может переименовать её.")
+        return
+
+    db.update_family_name(family["id"], new_name)
+    clear_user_state(user_id)
+    await update.message.reply_text(
+        f"✅ Семья переименована в «{new_name}».",
+        reply_markup=get_main_menu_keyboard()
     )
 
 
@@ -2250,15 +3080,27 @@ async def send_pending_reminders(context: ContextTypes.DEFAULT_TYPE):
         if reminder.get("is_recurring"):
             recurring_info = "\n🔄 Повторяющееся"
 
-        try:
-            await context.bot.send_message(
-                chat_id=reminder["user_id"],
-                text=f"🔔 Напоминание:\n\n{reminder['text']}\n\n({pet['name']}){recurring_info}",
-                reply_markup=reply_markup
-            )
-            db.mark_reminder_sent(reminder["id"])
-        except Exception as e:
-            logger.error(f"Не удалось отправить напоминание {reminder['id']}: {e}")
+        family_label = ""
+        # Определяем кому отправить
+        recipients = [reminder["user_id"]]
+        if reminder.get("family_id"):
+            members = db.get_family_members(reminder["family_id"])
+            recipients = [m["user_id"] for m in members]
+            family = db.get_user_family(reminder["user_id"])
+            if family:
+                family_label = f"\n👨‍👩‍👧‍👦 Семья «{family['name']}»"
+
+        for chat_id in recipients:
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"🔔 Напоминание:\n\n{reminder['text']}\n\n({pet['name']}){recurring_info}{family_label}",
+                    reply_markup=reply_markup
+                )
+            except Exception as e:
+                logger.error(f"Не удалось отправить напоминание {reminder['id']} пользователю {chat_id}: {e}")
+
+        db.mark_reminder_sent(reminder["id"])
 
 
 async def check_recurring_reminders(context: ContextTypes.DEFAULT_TYPE):
@@ -2380,6 +3222,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_reminder_day_callback(update, context)
     elif data.startswith("recurring_"):
         await handle_recurring_callback(update, context)
+    elif data.startswith("reminders_scope_"):
+        await handle_reminders_menu_callback(update, context)
     elif data.startswith("menu_"):
         await handle_reminders_menu_callback(update, context)
     elif data.startswith("remind_"):
@@ -2398,6 +3242,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_take_request_callback(update, context)
     elif data.startswith("note_tag_"):
         await handle_note_tag_callback(update, context)
+    elif data.startswith("family_"):
+        await handle_family_callback(update, context)
+    elif data.startswith("fam_invite_"):
+        await handle_invitation_callback(update, context)
+    elif data.startswith("scope_"):
+        await handle_scope_callback(update, context)
+    elif data.startswith(("history_personal", "history_family")):
+        await handle_scope_callback(update, context)
+    elif data.startswith(("export_personal", "export_family")):
+        await handle_scope_callback(update, context)
 
 
 def main():
