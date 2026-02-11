@@ -42,6 +42,14 @@ def _init_cyrillic_font():
     if env_font:
         candidates.append((env_font, None))
 
+    # Windows
+    candidates.append(
+        (
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+        )
+    )
+
     # Linux (наш Docker)
     candidates.append(
         (
@@ -225,16 +233,37 @@ def generate_pdf_report(
     visits = [r for r in records if r.get('is_visit')]
     if visits:
         story.append(Paragraph("Визиты к врачу", heading_style))
-        
-        visit_data = [["Дата", "Описание", "Тег"]]
-        for visit in visits[:20]:
+
+        visits_no_photo = [v for v in visits[:20] if not v.get('photo_path')]
+        visits_with_photo = [v for v in visits[:20] if v.get('photo_path')]
+
+        if visits_no_photo:
+            visit_data = [["Дата", "Описание", "Тег"]]
+            for visit in visits_no_photo:
+                date = format_date(visit['created_at'])
+                text = truncate_text(visit.get('text') or visit.get('description') or '-', 50)
+                tag = visit.get('tag') or '-'
+                visit_data.append([date, text, tag])
+            visit_table = create_table(visit_data)
+            story.append(visit_table)
+            story.append(Spacer(1, 3*mm))
+
+        for visit in visits_with_photo:
             date = format_date(visit['created_at'])
-            text = truncate_text(visit.get('text') or visit.get('description') or '-', 50)
-            tag = visit.get('tag') or '-'
-            visit_data.append([date, text, tag])
-        
-        visit_table = create_table(visit_data)
-        story.append(visit_table)
+            text = visit.get('text') or visit.get('description') or '-'
+            tag = visit.get('tag') or ''
+            tag_label = f"  [{tag}]" if tag else ""
+            story.append(Paragraph(f"<b>{date}</b>  —  {text}{tag_label}", normal_style))
+            photo_path = visit['photo_path']
+            if os.path.exists(photo_path):
+                try:
+                    img = Image(photo_path, width=60*mm, height=60*mm)
+                    img.hAlign = "LEFT"
+                    story.append(img)
+                except Exception:
+                    story.append(Paragraph("<i>[фото не удалось вставить]</i>", small_style))
+            story.append(Spacer(1, 4*mm))
+
         story.append(Spacer(1, 5*mm))
     
     # === Записи (по категориям) ===
@@ -256,29 +285,13 @@ def generate_pdf_report(
     # Выводим по категориям
     for tag, tag_records in sorted(tagged_records.items()):
         story.append(Paragraph(f"<b>{tag.capitalize()}</b>", normal_style))
-        
-        record_data = [["Дата", "Запись"]]
-        for record in tag_records[:15]:
-            date = format_date(record['created_at'])
-            text = truncate_text(record.get('text') or '-', 60)
-            record_data.append([date, text])
-        
-        record_table = create_table(record_data, col_widths=[35*mm, 120*mm])
-        story.append(record_table)
+        _add_records_with_photos(story, tag_records[:15], normal_style, small_style)
         story.append(Spacer(1, 3*mm))
-    
+
     # Остальные записи
     if untagged_records:
         story.append(Paragraph("<b>Прочие записи</b>", normal_style))
-        
-        record_data = [["Дата", "Запись"]]
-        for record in untagged_records[:20]:
-            date = format_date(record['created_at'])
-            text = truncate_text(record.get('text') or '-', 60)
-            record_data.append([date, text])
-        
-        record_table = create_table(record_data, col_widths=[35*mm, 120*mm])
-        story.append(record_table)
+        _add_records_with_photos(story, untagged_records[:20], normal_style, small_style)
     
     story.append(Spacer(1, 8*mm))
     
@@ -309,6 +322,38 @@ def generate_pdf_report(
     return filename
 
 
+def _add_records_with_photos(story, records_list, normal_style, small_style):
+    """Вывод записей: таблица для текстовых + фото под записями, у которых есть изображение."""
+    records_no_photo = [r for r in records_list if not r.get('photo_path')]
+    records_with_photo = [r for r in records_list if r.get('photo_path')]
+
+    # Записи без фото — компактная таблица
+    if records_no_photo:
+        record_data = [["Дата", "Запись"]]
+        for record in records_no_photo:
+            date = format_date(record['created_at'])
+            text = truncate_text(record.get('text') or '-', 60)
+            record_data.append([date, text])
+        record_table = create_table(record_data, col_widths=[35*mm, 120*mm])
+        story.append(record_table)
+        story.append(Spacer(1, 3*mm))
+
+    # Записи с фото — каждая отдельным блоком
+    for record in records_with_photo:
+        date = format_date(record['created_at'])
+        text = record.get('text') or '-'
+        story.append(Paragraph(f"<b>{date}</b>  —  {text}", normal_style))
+        photo_path = record['photo_path']
+        if os.path.exists(photo_path):
+            try:
+                img = Image(photo_path, width=60*mm, height=60*mm)
+                img.hAlign = "LEFT"
+                story.append(img)
+            except Exception:
+                story.append(Paragraph("<i>[фото не удалось вставить]</i>", small_style))
+        story.append(Spacer(1, 4*mm))
+
+
 def format_date(date_str: str) -> str:
     """Форматирование даты"""
     try:
@@ -323,6 +368,153 @@ def truncate_text(text: str, max_length: int) -> str:
     if len(text) <= max_length:
         return text
     return text[:max_length-3] + "..."
+
+
+def generate_family_pdf_report(
+    family_name: str,
+    pets_data: List[Dict],
+) -> str:
+    """
+    Генерация семейного PDF отчёта.
+
+    Args:
+        family_name: название семьи
+        pets_data: список словарей [{pet, records, reminders, photo_path}, ...]
+
+    Returns:
+        путь к PDF файлу
+    """
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"/tmp/family_report_{timestamp}.pdf"
+
+    doc = SimpleDocTemplate(
+        filename,
+        pagesize=A4,
+        rightMargin=20 * mm,
+        leftMargin=20 * mm,
+        topMargin=20 * mm,
+        bottomMargin=20 * mm,
+    )
+
+    styles = getSampleStyleSheet()
+
+    title_style = ParagraphStyle(
+        "FamilyTitle",
+        parent=styles["Title"],
+        fontName=FONT_BOLD,
+        fontSize=20,
+        spaceAfter=10 * mm,
+        textColor=HexColor("#2C3E50"),
+    )
+
+    heading_style = ParagraphStyle(
+        "FamilyHeading",
+        parent=styles["Heading2"],
+        fontName=FONT_BOLD,
+        fontSize=14,
+        spaceBefore=8 * mm,
+        spaceAfter=4 * mm,
+        textColor=HexColor("#34495E"),
+    )
+
+    pet_title_style = ParagraphStyle(
+        "FamilyPetTitle",
+        parent=styles["Heading1"],
+        fontName=FONT_BOLD,
+        fontSize=16,
+        spaceBefore=4 * mm,
+        spaceAfter=6 * mm,
+        textColor=HexColor("#2980B9"),
+    )
+
+    normal_style = ParagraphStyle(
+        "FamilyNormal",
+        parent=styles["Normal"],
+        fontName=FONT_NAME,
+        fontSize=10,
+        leading=14,
+    )
+
+    small_style = ParagraphStyle(
+        "FamilySmall",
+        parent=styles["Normal"],
+        fontName=FONT_NAME,
+        fontSize=9,
+        textColor=HexColor("#7F8C8D"),
+    )
+
+    story = []
+
+    story.append(Paragraph(f"Семейный отчёт: {family_name}", title_style))
+    report_date = datetime.now().strftime("%d.%m.%Y")
+    story.append(Paragraph(f"Дата отчёта: {report_date}", small_style))
+    story.append(Spacer(1, 10 * mm))
+
+    for idx, pd in enumerate(pets_data):
+        if idx > 0:
+            story.append(PageBreak())
+
+        pet = pd["pet"]
+        records = pd.get("records", [])
+        reminders = pd.get("reminders", [])
+        photo_path = pd.get("photo_path")
+
+        story.append(Paragraph(f"{pet['name']} ({pet.get('type', '')})", pet_title_style))
+
+        if photo_path and os.path.exists(photo_path):
+            try:
+                img = Image(photo_path, width=35 * mm, height=35 * mm)
+                img.hAlign = "RIGHT"
+                story.append(img)
+                story.append(Spacer(1, 3 * mm))
+            except Exception:
+                pass
+
+        details = []
+        gender_map = {"м": "мальчик", "ж": "девочка"}
+        if pet.get("gender"):
+            details.append(f"Пол: {gender_map.get(pet['gender'], pet['gender'])}")
+        if pet.get("breed"):
+            details.append(f"Порода: {pet['breed']}")
+        if pet.get("birth_date"):
+            details.append(f"Дата рождения: {pet['birth_date']}")
+        if pet.get("weight") is not None:
+            details.append(f"Вес: {pet['weight']} кг")
+        if pet.get("owner_name"):
+            details.append(f"Владелец: {pet['owner_name']}")
+        if details:
+            story.append(Paragraph("<br/>".join(details), normal_style))
+            story.append(Spacer(1, 5 * mm))
+
+        # Записи
+        if records:
+            story.append(Paragraph("Записи", heading_style))
+            record_data = [["Дата", "Запись", "Тег"]]
+            for r in records[:30]:
+                date = format_date(r["created_at"])
+                text = truncate_text(r.get("text") or r.get("description") or "-", 50)
+                tag = r.get("tag") or "-"
+                record_data.append([date, text, tag])
+            story.append(create_table(record_data))
+            story.append(Spacer(1, 5 * mm))
+
+        # Напоминания
+        if reminders:
+            story.append(Paragraph("Напоминания", heading_style))
+            rem_data = [["Дата", "Напоминание", "Статус"]]
+            for r in reminders[:20]:
+                date = format_date(r["created_at"])
+                text = truncate_text(r["text"], 45)
+                status = r["status"]
+                rem_data.append([date, text, status])
+            story.append(create_table(rem_data, col_widths=[30 * mm, 95 * mm, 30 * mm]))
+
+    # Подвал
+    story.append(Spacer(1, 15 * mm))
+    story.append(Paragraph("Семейный отчёт сгенерирован автоматически", small_style))
+
+    doc.build(story)
+    return filename
 
 
 def create_table(data: List[List[str]], col_widths: List = None) -> Table:
